@@ -25,7 +25,9 @@ export const DEFAULT_DEBOUNCE_MS = 500;
 export const STREAM_MAX_BYTES = 20_480;
 
 /** 企微 Bot 回复窗口 (6 分钟) */
-export const BOT_WINDOW_MS = 6 * 60 * 1000;
+// [dataclaw] Bot 超时窗口可通过环境变量 WECOM_BOT_WINDOW_MS 配置（默认 20 分钟）：
+// dataclaw Agent 任务常跑 5-20 分钟，上游硬编码 6 分钟不足。
+export const BOT_WINDOW_MS = Number(process.env.WECOM_BOT_WINDOW_MS) || 20 * 60 * 1000;
 
 /** 超时安全边际 (30 秒) */
 export const BOT_SWITCH_MARGIN_MS = 30_000;

@@ -17,6 +17,7 @@ import { PRUNE_INTERVAL_MS, WEBHOOK_PATHS } from "./types.js";
 import { monitorState, WebhookMonitorState } from "./state.js";
 import { registerWecomWebhookTarget, hasActiveTargets } from "./target.js";
 import { startAgentForStream } from "./monitor.js";
+import { enqueueWeComChatTask } from "../chat-queue.js";
 import { hasMultiAccounts } from "../accounts.js";
 import { DEFAULT_ACCOUNT_ID } from "../openclaw-compat.js";
 import { getWeComRuntime } from "../runtime.js";
@@ -260,23 +261,33 @@ async function flushPending(pending: PendingInbound): Promise<void> {
     );
 
     // Pass the first msg (with its media structure), and mergedContents for multi-message context
-    startAgentForStream({
-      target: enrichedTarget,
+    // [dataclaw] 按 accountId:chatId 串行排队，避免群聊并发提问互相抑制
+    // （ForegroundReplyFence 导致后到消息 stream 为空、只回"已处理完成"）。
+    // conversationKey 格式 wecom:accountId:userId:chatId，群聊取第 4 段起为 chatId。
+    const ckParts = conversationKey.split(":");
+    const chatId = ckParts.length >= 4 ? ckParts.slice(3).join(":") : (msg.chatid || msg.from?.userid || "unknown");
+    target.runtime.log?.(`[webhook] chat-queue: serializing streamId=${streamId} chatId=${chatId}`);
+    enqueueWeComChatTask({
       accountId: target.account.accountId,
-      msg,
-      streamId,
-      mergedContents: contents.length > 1 ? mergedContents : undefined,
-      mergedMsgids: msgids.length > 1 ? msgids : undefined,
-    }).catch((err) => {
-      streamStore.updateStream(streamId, (state) => {
-        state.error = err instanceof Error ? err.message : String(err);
-        state.content = state.content || `Error: ${state.error}`;
-        state.finished = true;
-      });
-      target.runtime.error?.(
-        `[webhook] Agent 处理失败 (streamId=${streamId}): ${String(err)}`,
-      );
-      streamStore.onStreamFinished(streamId);
+      chatId,
+      task: () => startAgentForStream({
+        target: enrichedTarget,
+        accountId: target.account.accountId,
+        msg,
+        streamId,
+        mergedContents: contents.length > 1 ? mergedContents : undefined,
+        mergedMsgids: msgids.length > 1 ? msgids : undefined,
+      }).catch((err) => {
+        streamStore.updateStream(streamId, (state) => {
+          state.error = err instanceof Error ? err.message : String(err);
+          state.content = state.content || `Error: ${state.error}`;
+          state.finished = true;
+        });
+        target.runtime.error?.(
+          `[webhook] Agent 处理失败 (streamId=${streamId}): ${String(err)}`,
+        );
+        streamStore.onStreamFinished(streamId);
+      }),
     });
   }
 }

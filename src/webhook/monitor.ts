@@ -893,6 +893,9 @@ export async function startAgentForStream(params: {
   // ──────────────────────────────────────────────────────────────────
   // 12. 调度 Agent 回复（核心 deliver 回调）
   // ──────────────────────────────────────────────────────────────────
+  // [dataclaw] try/catch 包裹 dispatch：LLM 限流/超时时推送友好中文提示，
+  // 避免 stream 无响应断开（英文技术错误用户看不懂，且只更新 store 不推送）
+  try {
   await core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
     ctx: ctxPayload,
     cfg: cfgForDispatch,
@@ -1012,33 +1015,78 @@ export async function startAgentForStream(params: {
           });
         }
 
-        // ── 超时渐进式检测（接近 6 分钟窗口，对齐 lh 版） ──
+        // ── 超时渐进式检测（接近 BOT_WINDOW_MS 窗口，对齐 lh 版） ──
         const now = Date.now();
         const deadline = current.createdAt + BOT_WINDOW_MS;
         const switchAt = deadline - BOT_SWITCH_MARGIN_MS;
         const nearTimeout = !current.fallbackMode && !current.finished && now >= switchAt;
-        if (nearTimeout) {
-          const agentOk = isAgentConfigured(target);
-          const prompt = buildFallbackPrompt({
-            kind: "timeout",
-            agentConfigured: agentOk,
-            userId: current.userId,
-            chatType: current.chatType,
-          });
+
+        // [dataclaw] 企微流式窗口主动截断：企微服务端 ~360s 后停止 stream_refresh 轮询，
+        // 用户看不到后续更新。在 330s（WECOM_STREAM_WINDOW_MS 可配）时主动截断流、追加提示。
+        // Agent 不被 kill——继续后台跑完，结果留在 session 历史中。
+        const STREAM_WINDOW_MS = Number(process.env.WECOM_STREAM_WINDOW_MS) || 330 * 1000;
+        const streamElapsed = now - current.createdAt;
+        if (!current.finished && !current.fallbackMode && streamElapsed > STREAM_WINDOW_MS) {
           target.runtime.log?.(
-            `[webhook] fallback(timeout): 触发切换（接近 6 分钟）chatType=${current.chatType} agentConfigured=${agentOk} hasResponseUrl=${Boolean(getActiveReplyUrl(streamId))}`,
+            `[webhook] stream-early-close: 企微流式窗口即将到期 elapsed=${Math.round(streamElapsed / 1000)}s，主动截断（Agent 继续后台运行）`,
           );
+          let finalText = "";
           streamStore.updateStream(streamId, (s) => {
-            s.fallbackMode = "timeout";
+            const existing = s.content || "";
+            const notice = "\n\n---\n⏳ 当前任务处理时间较长，系统正在后台执行中。\n完成后请发送\"查询上次执行结果\"获取回复。";
+            if (!existing.includes("正在后台处理中")) {
+              s.content = existing + notice;
+            }
             s.finished = true;
-            s.content = prompt;
-            s.fallbackPromptSentAt = s.fallbackPromptSentAt ?? Date.now();
+            finalText = s.content;
           });
           try {
-            await sendBotFallbackPromptNow({ streamId, text: prompt });
-            target.runtime.log?.(`[webhook] fallback(timeout): 群内提示已推送`);
+            await sendBotFallbackPromptNow({ streamId, text: finalText });
+            target.runtime.log?.(`[webhook] stream-early-close: 已推送截断提示 streamId=${streamId}`);
           } catch (err) {
-            target.runtime.error?.(`[webhook] fallback(timeout) prompt push failed streamId=${streamId}: ${String(err)}`);
+            target.runtime.error?.(`[webhook] stream-early-close: 推送失败 streamId=${streamId}: ${String(err)}`);
+          }
+          return;
+        }
+
+        if (nearTimeout) {
+          const agentOk = isAgentConfigured(target);
+          target.runtime.log?.(
+            `[webhook] fallback(timeout): 接近窗口上限 chatType=${current.chatType} agentConfigured=${agentOk} hasResponseUrl=${Boolean(getActiveReplyUrl(streamId))}`,
+          );
+          if (agentOk) {
+            const prompt = buildFallbackPrompt({
+              kind: "timeout",
+              agentConfigured: true,
+              userId: current.userId,
+              chatType: current.chatType,
+            });
+            streamStore.updateStream(streamId, (s) => {
+              s.fallbackMode = "timeout";
+              s.finished = true;
+              s.content = prompt;
+              s.fallbackPromptSentAt = s.fallbackPromptSentAt ?? Date.now();
+            });
+            try {
+              await sendBotFallbackPromptNow({ streamId, text: prompt });
+              target.runtime.log?.(`[webhook] fallback(timeout): 群内提示已推送，后续走 Agent 私信`);
+            } catch (err) {
+              target.runtime.error?.(`[webhook] fallback(timeout) prompt push failed streamId=${streamId}: ${String(err)}`);
+            }
+          } else {
+            // [dataclaw] Agent 未配置时超时不破坏性替换已有内容，仅追加截断提示
+            streamStore.updateStream(streamId, (s) => {
+              s.fallbackMode = "timeout";
+              s.finished = true;
+              const existing = s.content || "";
+              const timeoutNotice = "本次回复已达到企业微信群聊窗口上限，已保留已有内容并结束。";
+              if (!s.fallbackPromptSentAt && !existing.includes(timeoutNotice)) {
+                const separator = existing ? "\n\n" : "";
+                s.content = existing + separator + timeoutNotice;
+              }
+              s.fallbackPromptSentAt = s.fallbackPromptSentAt ?? Date.now();
+            });
+            target.runtime.log?.(`[webhook] fallback(timeout): Agent 未配置，追加截断提示并结束 stream（不替换已有内容）`);
           }
           return;
         }
@@ -1213,6 +1261,33 @@ export async function startAgentForStream(params: {
       },
     },
   });
+  } catch (dispatchErr) {
+    // [dataclaw] LLM 超时/限流友好提示：更新 stream 内容 + 经 response_url 主动推送，不 re-throw
+    const errMsg = String(dispatchErr);
+    const isLlmTimeout = errMsg.includes("LLM idle timeout")
+      || errMsg.includes("no response from model")
+      || errMsg.includes("rate limit")
+      || errMsg.includes("Too Many Requests")
+      || errMsg.includes("429");
+    const friendlyText = isLlmTimeout
+      ? "模型因限流响应超时，请稍后重新提问。"
+      : "处理过程出现异常，请稍后重试。";
+    target.runtime.error?.(`[webhook] dispatch error caught (streamId=${streamId}): ${errMsg}`);
+    streamStore.updateStream(streamId, (s) => {
+      if (!s.content.trim()) {
+        s.content = friendlyText;
+      } else {
+        s.content += "\n\n" + friendlyText;
+      }
+      s.finished = true;
+    });
+    try {
+      await sendBotFallbackPromptNow({ streamId, text: friendlyText });
+      target.runtime.log?.(`[webhook] dispatch-error: 已通过 response_url 推送错误提示 streamId=${streamId}`);
+    } catch (pushErr) {
+      target.runtime.log?.(`[webhook] dispatch-error: response_url 推送失败（stream_refresh 兜底）streamId=${streamId}: ${String(pushErr)}`);
+    }
+  }
 
   // ──────────────────────────────────────────────────────────────────
   // 13. 后处理：/new /reset 中文回执
