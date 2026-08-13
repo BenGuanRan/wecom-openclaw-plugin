@@ -3,8 +3,8 @@
  *
  * 流程（非阻塞 synthetic message 模式：工具立即返回 pending，答案随后以新消息到达）：
  * 1. AI 调用工具，传入 1-6 个问题（每个问题可带选项）
- * 2. 有选项的问题 → 逐个发送交互式模板卡片：
- *    - renderType=dropdown：multiple_interaction（下拉选择 + 提交按钮）
+ * 2. 有选项的问题 → 发送交互式模板卡片：
+ *    - renderType=dropdown：最多 3 个连续下拉问题合并为一张 multiple_interaction 卡片
  *    - renderType=vote：vote_interaction（投票选择 + 提交按钮）
  *    - renderType=button：button_interaction（每个选项一个按钮）
  *    - renderType=auto（默认）：单选且选项 ≤6 用按钮，其余用投票卡
@@ -131,7 +131,7 @@ interface AskUserQuestionItem {
 
 /** 单个问题对应的已发送卡片 */
 interface PendingQuestionCard {
-  questionIndex: number;
+  questionIndices: number[];
   taskId: string;
   cardType: string;
 }
@@ -189,10 +189,11 @@ function armTtlTimer(ctx: PendingQuestionContext, delayMs: number): void {
 /** 构造过期提示文本（只列出尚未回答的卡片问题） */
 function buildExpiredNoticeText(ctx: PendingQuestionContext): string {
   const unansweredHeaders = ctx.cards
-    .filter((card) => !ctx.answers.has(card.questionIndex))
-    .map((card) => {
-      const question = ctx.questions[card.questionIndex];
-      return question?.header?.trim() || `问题 ${card.questionIndex + 1}`;
+    .flatMap((card) => card.questionIndices)
+    .filter((questionIndex) => !ctx.answers.has(questionIndex))
+    .map((questionIndex) => {
+      const question = ctx.questions[questionIndex];
+      return question?.header?.trim() || `问题 ${questionIndex + 1}`;
     });
   const subject = unansweredHeaders.length > 0 ? unansweredHeaders.join("、") : "交互卡片提问";
   return [
@@ -340,6 +341,86 @@ function buildAskUserCard(params: {
   };
 }
 
+interface BuiltAskUserCard {
+  questionIndices: number[];
+  card: TemplateCard;
+}
+
+/** 企业微信 multiple_interaction 单张卡最多支持 3 个选择器。 */
+const MULTIPLE_INTERACTION_MAX_SELECTORS = 3;
+
+function buildDropdownCard(params: {
+  questionId: string;
+  entries: Array<{ questionIndex: number; question: AskUserQuestionItem }>;
+}): TemplateCard {
+  const { questionId, entries } = params;
+  const first = entries[0];
+  const taskId = buildTaskId(questionId, first.questionIndex);
+  return {
+    card_type: "multiple_interaction",
+    main_title: {
+      title: first.question.header?.trim() || "请回答",
+      desc: entries.length === 1 ? first.question.question.trim() : "请一次完成以下选择",
+    },
+    task_id: taskId,
+    select_list: entries.map(({ questionIndex, question }) => ({
+      question_key: buildTaskId(questionId, questionIndex),
+      title: question.header?.trim() || `问题 ${questionIndex + 1}`,
+      option_list: question.options.map((option, optionIndex) => ({
+        id: `opt${optionIndex}`,
+        text: truncateLabel(option.label),
+      })),
+    })),
+    submit_button: {
+      text: "提交",
+      key: `${EVENT_KEY_PREFIX}${questionId}:q${first.questionIndex}`,
+    },
+  };
+}
+
+/** 保持问题顺序，将连续 dropdown 按企微上限（3 个）合并，其余题型仍一题一卡。 */
+function buildAskUserCards(params: {
+  questionId: string;
+  questions: AskUserQuestionItem[];
+}): BuiltAskUserCard[] {
+  const { questionId, questions } = params;
+  const built: BuiltAskUserCard[] = [];
+  let questionIndex = 0;
+
+  while (questionIndex < questions.length) {
+    const question = questions[questionIndex];
+    if (question.options.length === 0) {
+      questionIndex++;
+      continue;
+    }
+    if (question.renderType !== "dropdown") {
+      built.push({
+        questionIndices: [questionIndex],
+        card: buildAskUserCard({ questionId, questionIndex, question }),
+      });
+      questionIndex++;
+      continue;
+    }
+
+    const entries: Array<{ questionIndex: number; question: AskUserQuestionItem }> = [];
+    while (
+      questionIndex < questions.length &&
+      entries.length < MULTIPLE_INTERACTION_MAX_SELECTORS
+    ) {
+      const candidate = questions[questionIndex];
+      if (candidate.options.length === 0 || candidate.renderType !== "dropdown") break;
+      entries.push({ questionIndex, question: candidate });
+      questionIndex++;
+    }
+    built.push({
+      questionIndices: entries.map((entry) => entry.questionIndex),
+      card: buildDropdownCard({ questionId, entries }),
+    });
+  }
+
+  return built;
+}
+
 // ============================================================================
 // 回调匹配与答案解析
 // ============================================================================
@@ -405,7 +486,7 @@ function matchAskUserEvent(body: MessageBody): AskUserEventMatch | undefined {
 
   // 无 event_key 信息时（仅 task_id），按卡片类型推断提交方式
   if (!kind) {
-    const card = ctx.cards.find((c) => c.questionIndex === questionIndex);
+    const card = ctx.cards.find((c) => c.questionIndices.includes(questionIndex));
     kind = card?.cardType === "button_interaction" ? "button" : "submit";
   }
 
@@ -445,12 +526,36 @@ function extractAnswer(match: AskUserEventMatch, body: MessageBody): string | un
   return resolveOptionLabels(question, optionIds).join(", ");
 }
 
+/** 一次提交可携带同一 multiple_interaction 卡片中的多个选择器答案。 */
+function extractAnswers(match: AskUserEventMatch, body: MessageBody): Map<number, string> | undefined {
+  const { ctx, questionIndex, kind } = match;
+  if (kind === "button") {
+    const answer = extractAnswer(match, body);
+    return answer ? new Map([[questionIndex, answer]]) : undefined;
+  }
+
+  const card = ctx.cards.find((candidate) => candidate.questionIndices.includes(questionIndex));
+  const questionIndices = card?.questionIndices ?? [questionIndex];
+  const answers = new Map<number, string>();
+  const selectedItems = body.event?.template_card_event?.selected_items?.selected_item ?? [];
+  for (const index of questionIndices) {
+    const question = ctx.questions[index];
+    const taskId = buildTaskId(ctx.questionId, index);
+    const selectedItem = selectedItems.find((item) => item.question_key === taskId);
+    const optionIds = selectedItem?.option_ids?.option_id?.filter(Boolean) ?? [];
+    if (optionIds.length === 0) return undefined;
+    answers.set(index, resolveOptionLabels(question, optionIds).join(", "));
+  }
+  return answers;
+}
+
 /** 汇总所有卡片答案为注入 Agent 的文本 */
 function buildAnswerText(ctx: PendingQuestionContext): string {
   const lines: string[] = [];
-  for (const card of ctx.cards) {
-    const question = ctx.questions[card.questionIndex];
-    const answer = ctx.answers.get(card.questionIndex);
+  const questionIndices = ctx.cards.flatMap((card) => card.questionIndices);
+  for (const questionIndex of questionIndices) {
+    const question = ctx.questions[questionIndex];
+    const answer = ctx.answers.get(questionIndex);
     if (!answer) continue;
     const header = question.header?.trim() || question.question.trim();
     lines.push(`- ${header}: ${answer}`);
@@ -511,25 +616,30 @@ export function handleWeComAskUserCardEvent(params: {
   }
 
   // 同一问题卡片重复回调（已收集过答案）→ 视为部分回答流程中的重复点击
-  if (ctx.answers.has(questionIndex)) {
+  const pendingCard = ctx.cards.find((card) => card.questionIndices.includes(questionIndex));
+  if (pendingCard?.questionIndices.every((index) => ctx.answers.has(index))) {
     return { status: "consumed", reason: "partial_answer" };
   }
 
-  const answer = extractAnswer(match, body);
-  if (!answer) {
+  const answers = extractAnswers(match, body);
+  if (!answers) {
     runtime.log?.(
       `[${accountId}] [ask-user] empty selection for question ${ctx.questionId} q${questionIndex}, keep pending`,
     );
     return { status: "consumed", reason: "empty_selection" };
   }
 
-  ctx.answers.set(questionIndex, answer);
-  runtime.log?.(
-    `[${accountId}] [ask-user] collected answer for question ${ctx.questionId} q${questionIndex}: ${answer}`,
-  );
+  for (const [answeredIndex, answer] of answers) {
+    ctx.answers.set(answeredIndex, answer);
+    runtime.log?.(
+      `[${accountId}] [ask-user] collected answer for question ${ctx.questionId} q${answeredIndex}: ${answer}`,
+    );
+  }
 
   // 仍有卡片问题未回答 → 等待其余回调
-  const allAnswered = ctx.cards.every((card) => ctx.answers.has(card.questionIndex));
+  const allAnswered = ctx.cards.every((card) =>
+    card.questionIndices.every((index) => ctx.answers.has(index)),
+  );
   if (!allAnswered) {
     return { status: "consumed", reason: "partial_answer" };
   }
@@ -667,6 +777,9 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
         "通过企业微信交互式卡片向用户提问。" +
         "发送成功后立即返回 pending 状态，用户的回答会作为后续消息到达本会话。" +
         "不要轮询或重复调用本工具——等待回答消息即可。" +
+        "当完成任务所需的多个字段已经明确时，应在一次调用的 questions 中全部提供；" +
+        "最多 3 个连续 dropdown 问题会合并为一张表单卡片、由用户一次提交。" +
+        "调用本工具时不要先输出说明文字，只生成工具调用。" +
         "选择题请提供 options 和 renderType：表单下拉必须用 dropdown，投票必须用 vote，" +
         "少量单选按钮可用 button，不指定偏好时用 auto；" +
         "开放式问题将 options 置为空数组（以普通文本提问，用户直接回复）。",
@@ -706,16 +819,9 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
 
         // ── 1. 发送交互卡片（有选项的问题，逐个发送，全部成功才登记 pending）──
         const cards: PendingQuestionCard[] = [];
-        const builtCards: Array<{ questionIndex: number; card: TemplateCard }> = [];
-        questions.forEach((question, questionIndex) => {
-          if (question.options.length === 0) return;
-          builtCards.push({
-            questionIndex,
-            card: buildAskUserCard({ questionId, questionIndex, question }),
-          });
-        });
+        const builtCards = buildAskUserCards({ questionId, questions });
 
-        for (const { questionIndex, card } of builtCards) {
+        for (const { questionIndices, card } of builtCards) {
           try {
             await wsClient.sendMessage(chatId, {
               msgtype: "template_card",
@@ -723,12 +829,12 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
             });
             saveTemplateCardToCache({ accountId, templateCard: card, runtime: toolRuntime });
             cards.push({
-              questionIndex,
-              taskId: card.task_id ?? buildTaskId(questionId, questionIndex),
+              questionIndices,
+              taskId: card.task_id ?? buildTaskId(questionId, questionIndices[0]),
               cardType: card.card_type,
             });
           } catch (err) {
-            console.error(`[wecom][ask-user] failed to send card q${questionIndex}: ${String(err)}`);
+            console.error(`[wecom][ask-user] failed to send card q${questionIndices.join(",")}: ${String(err)}`);
             return formatToolError(`发送提问卡片失败: ${String(err)}`);
           }
         }
@@ -807,6 +913,7 @@ export const _testing = {
   storePendingQuestion,
   consumePendingQuestion,
   buildAskUserCard,
+  buildAskUserCards,
   buildTaskId,
   buildExpiredNoticeText,
   sendExpiredNotice,
