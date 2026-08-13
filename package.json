@@ -1,6 +1,6 @@
 {
   "name": "@ali/openclaw-wecom-dataclaw",
-  "version": "2026.6.23-dataclaw.20260807.1",
+  "version": "2026.6.23-dataclaw.20260813.1",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

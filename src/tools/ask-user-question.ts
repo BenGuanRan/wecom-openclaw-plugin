@@ -4,8 +4,10 @@
  * 流程（非阻塞 synthetic message 模式：工具立即返回 pending，答案随后以新消息到达）：
  * 1. AI 调用工具，传入 1-6 个问题（每个问题可带选项）
  * 2. 有选项的问题 → 逐个发送交互式模板卡片：
- *    - 单选且选项 ≤6：button_interaction（每个选项一个按钮）
- *    - 多选或选项 >6：vote_interaction（选择题 + 提交按钮）
+ *    - renderType=dropdown：multiple_interaction（下拉选择 + 提交按钮）
+ *    - renderType=vote：vote_interaction（投票选择 + 提交按钮）
+ *    - renderType=button：button_interaction（每个选项一个按钮）
+ *    - renderType=auto（默认）：单选且选项 ≤6 用按钮，其余用投票卡
  *    无选项的问题 → 企业微信模板卡片不支持文本输入控件，降级为普通 markdown 提问，
  *    用户直接回复文本即可（答案以普通消息形式到达，不做拦截）
  * 3. execute() 发送成功后立即返回 { status: "pending" }，并 abort 当前 Agent Run
@@ -124,6 +126,7 @@ interface AskUserQuestionItem {
   header: string;
   options: AskUserOptionItem[];
   multiSelect: boolean;
+  renderType: "auto" | "button" | "vote" | "dropdown";
 }
 
 /** 单个问题对应的已发送卡片 */
@@ -138,6 +141,8 @@ interface PendingQuestionContext {
   accountId: string;
   chatId: string;
   chatType: "single" | "group";
+  /** OpenClaw 会话标识；同一会话的新提问会使旧提问失效 */
+  sessionKey?: string;
   /** 被提问的用户 userid（群聊中仅该用户可回答） */
   senderUserId?: string;
   questions: AskUserQuestionItem[];
@@ -221,6 +226,13 @@ async function sendExpiredNotice(ctx: PendingQuestionContext): Promise<void> {
 }
 
 function storePendingQuestion(init: Omit<PendingQuestionContext, "ttlTimer" | "answers" | "submitted" | "createdAt">): PendingQuestionContext {
+  if (init.sessionKey) {
+    for (const existing of pendingQuestions.values()) {
+      if (existing.accountId === init.accountId && existing.sessionKey === init.sessionKey) {
+        consumePendingQuestion(existing.questionId);
+      }
+    }
+  }
   const ctx: PendingQuestionContext = {
     ...init,
     answers: new Map(),
@@ -256,8 +268,10 @@ function truncateLabel(label: string): string {
 
 /**
  * 为单个带选项的问题构造交互卡片：
- * - 单选且选项 ≤6 → button_interaction（点击即提交，回调 event_key 携带选项）
- * - 其余 → vote_interaction（选择题 + 提交按钮，回调 selected_items 携带选项）
+ * - dropdown → multiple_interaction（下拉选择 + 提交按钮）
+ * - vote → vote_interaction（选择题 + 提交按钮）
+ * - button → button_interaction（点击即提交）
+ * - auto → 单选且选项 ≤6 用按钮，其余用投票卡
  */
 function buildAskUserCard(params: {
   questionId: string;
@@ -269,7 +283,32 @@ function buildAskUserCard(params: {
   const title = question.header?.trim() || "请回答";
   const desc = question.question.trim();
 
-  if (!question.multiSelect && question.options.length <= BUTTON_CARD_MAX_OPTIONS) {
+  if (question.renderType === "dropdown") {
+    return {
+      card_type: "multiple_interaction",
+      main_title: { title, desc },
+      task_id: taskId,
+      select_list: [
+        {
+          question_key: taskId,
+          title,
+          option_list: question.options.map((option, optionIndex) => ({
+            id: `opt${optionIndex}`,
+            text: truncateLabel(option.label),
+          })),
+        },
+      ],
+      submit_button: {
+        text: "提交",
+        key: `${EVENT_KEY_PREFIX}${questionId}:q${questionIndex}`,
+      },
+    };
+  }
+
+  const useButton =
+    question.renderType === "button" ||
+    (question.renderType === "auto" && !question.multiSelect && question.options.length <= BUTTON_CARD_MAX_OPTIONS);
+  if (useButton) {
     return {
       card_type: "button_interaction",
       main_title: { title, desc },
@@ -537,6 +576,13 @@ const ASK_USER_QUESTION_PARAMETERS = {
             type: "boolean" as const,
             description: "是否允许多选（options 为空时忽略）",
           },
+          renderType: {
+            type: "string" as const,
+            enum: ["auto", "button", "vote", "dropdown"],
+            description:
+              "卡片渲染方式。需要表单下拉时必须使用 dropdown；需要投票卡时使用 vote；" +
+              "button 仅适用于不超过 6 个选项的单选；auto 保持兼容并自动选择按钮或投票卡。",
+          },
         },
         required: ["question", "header", "options", "multiSelect"],
       },
@@ -590,11 +636,22 @@ function normalizeQuestions(params: unknown): { ok: true; questions: AskUserQues
     if (options.length > MAX_OPTIONS_PER_QUESTION) {
       return { ok: false, error: `questions[${i}] 选项不能超过 ${MAX_OPTIONS_PER_QUESTION} 个` };
     }
+    const renderType = raw?.renderType ?? "auto";
+    if (!["auto", "button", "vote", "dropdown"].includes(renderType)) {
+      return { ok: false, error: `questions[${i}].renderType 必须是 auto、button、vote 或 dropdown` };
+    }
+    if (renderType === "button" && (Boolean(raw?.multiSelect) || options.length > BUTTON_CARD_MAX_OPTIONS)) {
+      return { ok: false, error: `questions[${i}] 的 button 仅支持不超过 ${BUTTON_CARD_MAX_OPTIONS} 个选项的单选` };
+    }
+    if (renderType === "dropdown" && Boolean(raw?.multiSelect)) {
+      return { ok: false, error: `questions[${i}] 的 dropdown 不支持多选；多选请使用 vote` };
+    }
     normalized.push({
       question,
       header: String(raw?.header ?? "").trim() || `问题 ${i + 1}`,
       options,
       multiSelect: Boolean(raw?.multiSelect),
+      renderType: renderType as AskUserQuestionItem["renderType"],
     });
   }
 
@@ -610,7 +667,8 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
         "通过企业微信交互式卡片向用户提问。" +
         "发送成功后立即返回 pending 状态，用户的回答会作为后续消息到达本会话。" +
         "不要轮询或重复调用本工具——等待回答消息即可。" +
-        "选择题请提供 options（渲染为按钮/投票卡片）；" +
+        "选择题请提供 options 和 renderType：表单下拉必须用 dropdown，投票必须用 vote，" +
+        "少量单选按钮可用 button，不指定偏好时用 auto；" +
         "开放式问题将 options 置为空数组（以普通文本提问，用户直接回复）。",
       parameters: ASK_USER_QUESTION_PARAMETERS,
 
@@ -697,6 +755,7 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
             accountId,
             chatId,
             chatType,
+            sessionKey: ctx.sessionKey?.trim() || undefined,
             senderUserId,
             questions,
             cards,
@@ -743,6 +802,8 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
 
 /** @internal 测试专用：暴露内部状态与构造函数（对齐 chat-queue 的 _resetChatQueueState 模式） */
 export const _testing = {
+  parameters: ASK_USER_QUESTION_PARAMETERS,
+  normalizeQuestions,
   storePendingQuestion,
   consumePendingQuestion,
   buildAskUserCard,
