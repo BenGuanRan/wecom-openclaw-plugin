@@ -659,7 +659,11 @@ const ASK_USER_QUESTION_PARAMETERS = {
   properties: {
     questions: {
       type: "array" as const,
-      description: `要向用户提问的问题列表（1-${MAX_QUESTIONS} 个）`,
+      description:
+        `要向用户提问的问题列表（1-${MAX_QUESTIONS} 个）。需要一次收集多个字段时，` +
+        "请把所有问题放在本数组的一次调用中；其中带 options 且 multiSelect=false 的问题必须全部使用 " +
+        "renderType=dropdown。每 3 个连续 dropdown 问题可合并为一张表单卡片一次提交；超过 3 个或被其他题型打断时会分卡。" +
+        "不要把普通字段选择误用为 vote。",
       minItems: 1,
       maxItems: MAX_QUESTIONS,
       items: {
@@ -688,10 +692,12 @@ const ASK_USER_QUESTION_PARAMETERS = {
           },
           renderType: {
             type: "string" as const,
-            enum: ["auto", "button", "vote", "dropdown"],
+            enum: ["dropdown", "vote", "button", "auto"],
             description:
-              "卡片渲染方式。需要表单下拉时必须使用 dropdown；需要投票卡时使用 vote；" +
-              "button 仅适用于不超过 6 个选项的单选；auto 保持兼容并自动选择按钮或投票卡。",
+              "卡片渲染方式。dropdown 是收集表单字段的默认选择：当 questions 中有 2 个及以上问题时，" +
+              "所有带 options 且 multiSelect=false 的问题都必须使用 dropdown；每 3 个连续 dropdown 问题合并为一张卡片。" +
+              "vote 仅用于用户明确要求‘投票’，或该题 multiSelect=true；不能因为问题带选项就使用 vote。" +
+              "button 仅用于单个、独立且不超过 6 个选项的单选问题；auto 仅为旧调用兼容，不用于多问题表单。",
           },
         },
         required: ["question", "header", "options", "multiSelect"],
@@ -777,11 +783,12 @@ export function registerWeComAskUserQuestionTool(api: OpenClawPluginApi): void {
         "通过企业微信交互式卡片向用户提问。" +
         "发送成功后立即返回 pending 状态，用户的回答会作为后续消息到达本会话。" +
         "不要轮询或重复调用本工具——等待回答消息即可。" +
-        "当完成任务所需的多个字段已经明确时，应在一次调用的 questions 中全部提供；" +
-        "最多 3 个连续 dropdown 问题会合并为一张表单卡片、由用户一次提交。" +
-        "调用本工具时不要先输出说明文字，只生成工具调用。" +
-        "选择题请提供 options 和 renderType：表单下拉必须用 dropdown，投票必须用 vote，" +
-        "少量单选按钮可用 button，不指定偏好时用 auto；" +
+        "当完成任务所需的多个字段已经明确时，必须在一次调用的 questions 中全部提供。" +
+        "【多字段强制规则】questions 有 2 个及以上问题时，所有带 options 且 multiSelect=false 的问题必须设置 " +
+        "renderType=dropdown；严禁设置为 vote、button 或 auto。最多 3 个连续 dropdown 问题会合并为一张表单卡片，" +
+        "由用户一次提交。vote 仅限用户明确要求投票，或该题 multiSelect=true。" +
+        "调用本工具的消息必须只包含工具调用，不要在工具调用前后输出说明文字。" +
+        "单个独立选择题才可按需使用 button 或 auto；" +
         "开放式问题将 options 置为空数组（以普通文本提问，用户直接回复）。",
       parameters: ASK_USER_QUESTION_PARAMETERS,
 
